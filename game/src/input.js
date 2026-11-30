@@ -1,75 +1,92 @@
-// Emberfall Vale — input: keyboard and mouse, in world coordinates.
-// Holds the keys that are down and where the mouse is; main.js turns
-// screen coordinates into world coordinates through the camera.
+// Emberfall Vale — keyboard and mouse, in world coordinates.
+//
+// This module only remembers what is held down and where the pointer is.
+// It never decides what a press means: main.js reads the state once per
+// frame and turns screen coordinates into world coordinates through the
+// camera.
+
+// The four movement directions, each with the keys that drive it.
+const DIRECTIONS = [
+  ['up', 'KeyW', 'ArrowUp'],
+  ['down', 'KeyS', 'ArrowDown'],
+  ['left', 'KeyA', 'ArrowLeft'],
+  ['right', 'KeyD', 'ArrowRight'],
+];
+
+// Look up which direction a key code belongs to, if any.
+function directionOf(code) {
+  for (const [dir, ...codes] of DIRECTIONS) {
+    if (codes.includes(code)) return dir;
+  }
+  return null;
+}
 
 export function createInput() {
-  return {
-    up: false,
-    down: false,
-    left: false,
-    right: false,
+  const state = {
     mouseDown: false,
-    mouseX: 0, // canvas (screen) coordinates
+    // Pointer in canvas (screen) coordinates.
+    mouseX: 0,
     mouseY: 0,
-    worldX: 0, // world coordinates, refreshed by main.js each frame
+    // Pointer in world coordinates, refreshed by main.js each frame.
+    worldX: 0,
     worldY: 0,
     // One-shot presses, eaten by main.js once per frame.
     pressed: new Set(),
   };
+  for (const [dir] of DIRECTIONS) state[dir] = false;
+  return state;
 }
 
-const KEYMAP = {
-  KeyW: 'up',
-  ArrowUp: 'up',
-  KeyS: 'down',
-  ArrowDown: 'down',
-  KeyA: 'left',
-  ArrowLeft: 'left',
-  KeyD: 'right',
-  ArrowRight: 'right',
-};
-
 export function attachInput(input, canvas) {
-  window.addEventListener('keydown', (e) => {
-    const dir = KEYMAP[e.code];
+  function onKeyDown(e) {
+    const dir = directionOf(e.code);
     if (dir) {
       input[dir] = true;
       e.preventDefault();
     }
-    // Record one-shot keys so main.js can react once per press.
+    // Remember one-shot keys so main.js can react once per press.
     if (!e.repeat) input.pressed.add(e.code);
     if (e.code === 'Space') e.preventDefault();
-  });
-  window.addEventListener('keyup', (e) => {
-    const dir = KEYMAP[e.code];
-    if (dir) input[dir] = false;
-  });
-  window.addEventListener('blur', () => {
-    input.up = input.down = input.left = input.right = false;
-    input.mouseDown = false;
-  });
+  }
 
-  canvas.addEventListener('mousemove', (e) => {
+  function onKeyUp(e) {
+    const dir = directionOf(e.code);
+    if (dir) input[dir] = false;
+  }
+
+  function onBlur() {
+    for (const [dir] of DIRECTIONS) input[dir] = false;
+    input.mouseDown = false;
+  }
+
+  function onMouseMove(e) {
     const rect = canvas.getBoundingClientRect();
-    input.mouseX = (e.clientX - rect.left) * (canvas.width / rect.width);
-    input.mouseY = (e.clientY - rect.top) * (canvas.height / rect.height);
-  });
-  canvas.addEventListener('mousedown', (e) => {
+    input.mouseX = ((e.clientX - rect.left) * canvas.width) / rect.width;
+    input.mouseY = ((e.clientY - rect.top) * canvas.height) / rect.height;
+  }
+
+  function onMouseDown(e) {
     if (e.button === 0) input.mouseDown = true;
-  });
-  window.addEventListener('mouseup', (e) => {
+  }
+
+  function onMouseUp(e) {
     if (e.button === 0) input.mouseDown = false;
-  });
+  }
+
+  window.addEventListener('keydown', onKeyDown);
+  window.addEventListener('keyup', onKeyUp);
+  window.addEventListener('blur', onBlur);
+  window.addEventListener('mouseup', onMouseUp);
+  canvas.addEventListener('mousemove', onMouseMove);
+  canvas.addEventListener('mousedown', onMouseDown);
   canvas.addEventListener('contextmenu', (e) => e.preventDefault());
 }
 
 // Was this key pressed since the last frame? Eats the press.
 export function wasPressed(input, code) {
-  if (input.pressed.has(code)) {
-    input.pressed.delete(code);
-    return true;
-  }
-  return false;
+  if (!input.pressed.has(code)) return false;
+  input.pressed.delete(code);
+  return true;
 }
 
 // Throw away any one-shot presses left over at the end of a frame.

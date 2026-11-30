@@ -1,26 +1,35 @@
 // Emberfall Vale — main: game state, loop, gathering, combat, screens.
+//
 // The glue between the modules: input -> player -> world -> creatures
-// -> render, one frame at a time.
+// -> render, one frame at a time. Nothing is drawn here and nothing is
+// simulated here; this file only decides what happens when, and in what
+// order the other modules run.
 
 import {
-  VIEW_W,
-  VIEW_H,
-  PICKUP_RANGE,
-  AXE_REACH,
   AXE_ARC,
-  WOOD_PER_TREE,
-  STONE_PER_ROCK,
+  AXE_REACH,
+  PICKUP_RANGE,
   RECIPES,
+  STONE_PER_ROCK,
+  WOOD_PER_TREE,
 } from './config.js';
-import { createWorld, tickClock, isNight, nearestNode, nearestCampfire } from './world.js';
-import { createPlayer, updatePlayer, addItem, eatSelected, hurtPlayer, canSwing, startSwing } from './player.js';
-import { createWolfPack, updateWolves, axeHitWolves } from './creatures.js';
+import { createWorld, isNight, nearestCampfire, nearestNode, tickClock } from './world.js';
+import {
+  addItem,
+  canSwing,
+  createPlayer,
+  eatSelected,
+  hurtPlayer,
+  startSwing,
+  updatePlayer,
+} from './player.js';
+import { axeHitWolves, createWolfPack, updateWolves } from './creatures.js';
 import { craft } from './craft.js';
-import { createInput, attachInput, wasPressed, endFrame } from './input.js';
+import { attachInput, createInput, endFrame, wasPressed } from './input.js';
 import { createAudio, ensureAudio, sfx } from './audio.js';
-import { render, cameraFor } from './render.js';
-import { stageShot, SHOTS } from './shots.js';
-import { clamp, dist, angleTo } from './random.js';
+import { cameraFor, render } from './render.js';
+import { SHOTS, stageShot } from './shots.js';
+import { angleTo, clamp, dist } from './random.js';
 
 const canvas = document.getElementById('game');
 const ctx = canvas.getContext('2d');
@@ -34,12 +43,14 @@ function newGame(seed) {
     world,
     player,
     pack,
-    state: 'title', // title | play | craft | dead
+    // title | play | craft | dead
+    state: 'title',
     score: 0,
     toast: '',
     toastTimer: 0,
     hint: '',
-    frozen: false, // staged screenshots freeze the clock
+    // Staged screenshots freeze the clock.
+    frozen: false,
     time: 0,
     elapsed: 0,
     mouseHeld: false,
@@ -61,9 +72,56 @@ function setToast(game, msg, seconds) {
 
 // --- Gathering and combat --------------------------------------------------
 
-function tryGather(game) {
+// What each breakable node drops, and what it says when struck or felled.
+const NODE_SPECS = {
+  tree: {
+    list: 'trees',
+    drop: 'wood',
+    per: WOOD_PER_TREE,
+    hitVerb: 'Chop',
+    breakVerb: 'Tree felled!',
+    hitSound: 'chop',
+    breakSound: 'treeFall',
+  },
+  rock: {
+    list: 'rocks',
+    drop: 'stone',
+    per: STONE_PER_ROCK,
+    hitVerb: 'Strike',
+    breakVerb: 'Rock broken!',
+    hitSound: 'rockHit',
+    breakSound: 'rockHit',
+  },
+};
+
+// One axe blow against a tree or a rock. Falls it at zero hits.
+function strikeNode(game, node, kind, angle) {
   const { world, player } = game;
-  const angle = Math.atan2(input.worldY - player.y, input.worldX - player.x);
+  const spec = NODE_SPECS[kind];
+  startSwing(player, angle);
+  node.hits -= 1;
+  if (node.hits > 0) {
+    sfx[spec.hitSound](audio);
+    setToast(game, spec.hitVerb + '… (' + node.hits + ' more)');
+    return;
+  }
+  world[spec.list] = world[spec.list].filter((n) => n !== node);
+  addItem(player, spec.drop, spec.per);
+  sfx[spec.breakSound](audio);
+  setToast(game, spec.breakVerb + ' +' + spec.per + ' ' + spec.drop);
+}
+
+// The nearest node of a kind that the axe can actually reach.
+function nodeInReach(world, kind, player) {
+  const node = nearestNode(world[NODE_SPECS[kind].list], player.x, player.y, PICKUP_RANGE + 60);
+  if (!node) return null;
+  if (dist(player.x, player.y, node.x, node.y) >= AXE_REACH + 30) return null;
+  return node;
+}
+
+function tryGather(game) {
+  const { player } = game;
+  const angle = angleTo(player.x, player.y, input.worldX, input.worldY);
 
   // Wolves first: an axe swing in their direction hits them.
   const wolvesHit = axeHitWolves(game.pack, player, angle, AXE_REACH, AXE_ARC);
@@ -75,38 +133,16 @@ function tryGather(game) {
   }
 
   // Trees: three chops fells one, and it drops wood.
-  const tree = nearestNode(world.trees, player.x, player.y, PICKUP_RANGE + 60);
-  const treeInArc =
-    tree && dist(player.x, player.y, tree.x, tree.y) < AXE_REACH + 30;
-  if (treeInArc) {
-    startSwing(player, angle);
-    tree.hits -= 1;
-    if (tree.hits <= 0) {
-      world.trees = world.trees.filter((t) => t !== tree);
-      addItem(player, 'wood', WOOD_PER_TREE);
-      sfx.treeFall(audio);
-      setToast(game, 'Tree felled! +' + WOOD_PER_TREE + ' wood');
-    } else {
-      sfx.chop(audio);
-      setToast(game, 'Chop… (' + tree.hits + ' more)');
-    }
+  const tree = nodeInReach(game.world, 'tree', player);
+  if (tree) {
+    strikeNode(game, tree, 'tree', angle);
     return;
   }
 
   // Rocks: three strikes breaks one, and it drops stone.
-  const rock = nearestNode(world.rocks, player.x, player.y, PICKUP_RANGE + 60);
-  if (rock && dist(player.x, player.y, rock.x, rock.y) < AXE_REACH + 30) {
-    startSwing(player, angle);
-    rock.hits -= 1;
-    if (rock.hits <= 0) {
-      world.rocks = world.rocks.filter((r) => r !== rock);
-      addItem(player, 'stone', STONE_PER_ROCK);
-      sfx.rockHit(audio);
-      setToast(game, 'Rock broken! +' + STONE_PER_ROCK + ' stone');
-    } else {
-      sfx.rockHit(audio);
-      setToast(game, 'Strike… (' + rock.hits + ' more)');
-    }
+  const rock = nodeInReach(game.world, 'rock', player);
+  if (rock) {
+    strikeNode(game, rock, 'rock', angle);
     return;
   }
 
@@ -135,16 +171,67 @@ function tryInteract(game) {
 
 // --- Score -----------------------------------------------------------------
 
-function computeScore(game) {
+function tallyScore(game) {
   return (game.world.day - 1) * 10 + game.player.wolvesDrivenOff;
 }
 
 // --- One frame of play -----------------------------------------------------
 
+// Number keys 1-9 (top row or numpad) pressed this frame, as an index.
+function digitPressed(input, i) {
+  return wasPressed(input, 'Digit' + (i + 1)) || wasPressed(input, 'Numpad' + (i + 1));
+}
+
+function handleKeys(game) {
+  const { player, world } = game;
+  if (wasPressed(input, 'KeyC')) {
+    if (game.state === 'play') game.state = 'craft';
+    else if (game.state === 'craft') game.state = 'play';
+  }
+  if (game.state === 'craft') {
+    for (let i = 0; i < RECIPES.length; i++) {
+      if (!digitPressed(input, i)) continue;
+      const msg = craft(player, world, RECIPES[i].id);
+      setToast(game, msg);
+      if (msg.indexOf('Not enough') !== 0 && msg.indexOf('Need to') !== 0) {
+        if (RECIPES[i].id === 'campfire') sfx.fireIgnite(audio);
+        else sfx.craft(audio);
+      }
+    }
+    return;
+  }
+  for (let i = 0; i < 4; i++) {
+    if (digitPressed(input, i)) player.selected = i;
+  }
+  if (wasPressed(input, 'KeyQ')) {
+    const msg = eatSelected(player);
+    if (msg) {
+      setToast(game, msg);
+      sfx.eat(audio);
+    } else {
+      setToast(game, 'Nothing edible in this slot. Pick berries first (E).');
+    }
+  }
+  if (wasPressed(input, 'KeyE')) tryInteract(game);
+}
+
+// The small hint under the toast line, from whatever is nearby.
+function refreshHint(game) {
+  const { world, player } = game;
+  const bush = nearestNode(world.bushes, player.x, player.y, PICKUP_RANGE);
+  if (bush && bush.berries > 0) {
+    game.hint = 'Press E to pick berries';
+    return;
+  }
+  const fire = nearestCampfire(world, player.x, player.y, 320);
+  game.hint = fire ? 'Near a campfire — press C, then 3 to roast berries' : '';
+}
+
 function update(game, dt) {
   const { world, player, pack } = game;
   if (game.state === 'title' || game.state === 'dead') return;
-  if (game.frozen) return; // staged screenshots do not advance
+  // Staged screenshots do not advance.
+  if (game.frozen) return;
 
   game.elapsed += dt;
   if (game.toastTimer > 0) game.toastTimer -= dt;
@@ -154,39 +241,7 @@ function update(game, dt) {
   input.worldX = input.mouseX + cam.x;
   input.worldY = input.mouseY + cam.y;
 
-  // One-shot keys.
-  if (wasPressed(input, 'KeyC')) {
-    if (game.state === 'play') game.state = 'craft';
-    else if (game.state === 'craft') game.state = 'play';
-  }
-  if (game.state === 'craft') {
-    for (let i = 0; i < RECIPES.length; i++) {
-      if (wasPressed(input, 'Digit' + (i + 1)) || wasPressed(input, 'Numpad' + (i + 1))) {
-        const msg = craft(player, world, RECIPES[i].id);
-        setToast(game, msg);
-        if (msg.indexOf('Not enough') !== 0 && msg.indexOf('Need to') !== 0) {
-          if (RECIPES[i].id === 'campfire') sfx.fireIgnite(audio);
-          else sfx.craft(audio);
-        }
-      }
-    }
-  } else {
-    for (let i = 0; i < 4; i++) {
-      if (wasPressed(input, 'Digit' + (i + 1)) || wasPressed(input, 'Numpad' + (i + 1))) {
-        player.selected = i;
-      }
-    }
-    if (wasPressed(input, 'KeyQ')) {
-      const msg = eatSelected(player);
-      if (msg) {
-        setToast(game, msg);
-        sfx.eat(audio);
-      } else {
-        setToast(game, 'Nothing edible in this slot. Pick berries first (E).');
-      }
-    }
-    if (wasPressed(input, 'KeyE')) tryInteract(game);
-  }
+  handleKeys(game);
 
   // Holding the mouse keeps the axe swinging.
   if (input.mouseDown && canSwing(player) && game.state === 'play') {
@@ -219,16 +274,8 @@ function update(game, dt) {
     sfx.wolfDie(audio);
   }
 
-  // Context hint under the toast line.
-  const bush = nearestNode(world.bushes, player.x, player.y, PICKUP_RANGE);
-  if (bush && bush.berries > 0) game.hint = 'Press E to pick berries';
-  else {
-    const fire = nearestCampfire(world, player.x, player.y, 320);
-    if (fire) game.hint = 'Near a campfire — press C, then 3 to roast berries';
-    else game.hint = '';
-  }
-
-  game.score = computeScore(game);
+  refreshHint(game);
+  game.score = tallyScore(game);
 
   // Death.
   if (player.dead && game.state !== 'dead') {
@@ -240,6 +287,24 @@ function update(game, dt) {
 // --- Main loop -------------------------------------------------------------
 
 let last = performance.now();
+
+// Audio may only start after a gesture; poll the pressed set cheaply.
+let audioUnlocked = false;
+function ensureAudioOnGesture() {
+  if (audioUnlocked) return;
+  if (input.pressed.size > 0 || input.mouseDown) {
+    ensureAudio(audio);
+    audioUnlocked = true;
+  }
+}
+
+function startOver() {
+  game = newGame(game.seed + 1);
+  window.__game = game;
+  game.state = 'play';
+  setToast(game, 'A new dawn. Gather before dark.', 5);
+}
+
 function frame(now) {
   const dt = clamp((now - last) / 1000, 0, 0.1);
   last = now;
@@ -251,10 +316,7 @@ function frame(now) {
     setToast(game, 'Day 1 — gather wood, stone and berries before dark.', 5);
   }
   if (game.state === 'dead' && wasPressed(input, 'KeyR')) {
-    game = newGame(game.seed + 1);
-    window.__game = game;
-    game.state = 'play';
-    setToast(game, 'A new dawn. Gather before dark.', 5);
+    startOver();
   }
   // R also starts from the title screen.
   if (game.state === 'title' && wasPressed(input, 'KeyR')) {
@@ -265,16 +327,6 @@ function frame(now) {
   render(ctx, game);
   endFrame(input);
   requestAnimationFrame(frame);
-}
-
-// Audio may only start after a gesture; poll the pressed set cheaply.
-let audioUnlocked = false;
-function ensureAudioOnGesture() {
-  if (audioUnlocked) return;
-  if (input.pressed.size > 0 || input.mouseDown) {
-    ensureAudio(audio);
-    audioUnlocked = true;
-  }
 }
 
 // --- Screenshot staging ----------------------------------------------------
